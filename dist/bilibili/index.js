@@ -4,34 +4,407 @@ const axios_1 = require("axios");
 const dayjs = require("dayjs");
 const he = require("he");
 const CryptoJs = require("crypto-js");
-const { load } = require('cheerio');
+const { load } = require("cheerio");
+const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36";
 const headers = {
-    "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/89.0.4389.90 Safari/537.36 Edg/89.0.774.63",
+    "user-agent": UA,
     accept: "*/*",
     "accept-encoding": "gzip, deflate, br",
     "accept-language": "zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6",
 };
-let cookie;
-async function getCid(bvid, aid) {
-    const params = bvid
-        ? {
-            bvid: bvid,
+let cookie = null;
+async function getCookie() {
+    if (!cookie) {
+        cookie = (await axios_1.default.get("https://api.bilibili.com/x/frontend/finger/spi", {
+            headers: { "User-Agent": UA },
+        })).data.data;
+    }
+    return cookie;
+}
+function getCookieString() {
+    if (!cookie)
+        return "";
+    return `buvid3=${cookie.b_3};buvid4=${cookie.b_4}`;
+}
+const BILI_API_TIMEOUT_MS = 15000;
+const BILI_PROBE_TIMEOUT_MS = 5000;
+const BILI_CHECK_CDN = true;
+function biliMediaHeaders(item) {
+    const videoId = item.bvid || (item.aid ? "av" + item.aid : "");
+    return {
+        "user-agent": UA,
+        accept: "*/*",
+        referer: "https://www.bilibili.com/" +
+            (videoId ? "video/" + videoId + "/" : ""),
+    };
+}
+function biliApiHeaders(item) {
+    const result = Object.assign({}, biliMediaHeaders(item), {
+        origin: "https://www.bilibili.com",
+        accept: "application/json, text/plain, */*",
+    });
+    const anonymousCookie = getCookieString();
+    if (anonymousCookie)
+        result.cookie = anonymousCookie;
+    return result;
+}
+function biliNetworkReason(error) {
+    if (error && error.response)
+        return "HTTP " + error.response.status;
+    if (error && (error.code === "ECONNABORTED" || error.code === "ETIMEDOUT")) {
+        return "timeout";
+    }
+    return error && error.code ? String(error.code) : "network error";
+}
+async function biliRequest(stage, path, params, item) {
+    let response;
+    try {
+        response = await axios_1.default.get("https://api.bilibili.com" + path, {
+            params,
+            headers: biliApiHeaders(item),
+            timeout: BILI_API_TIMEOUT_MS,
+        });
+    }
+    catch (error) {
+        throw new Error("[BiliNetwork] " + stage + ": " + biliNetworkReason(error));
+    }
+    const body = response.data;
+    if (!body || typeof body !== "object" || body.code !== 0 || !body.data) {
+        const code = body && body.code !== undefined ? body.code : "missing";
+        const message = body && typeof body.message === "string"
+            ? body.message.slice(0, 180) : "invalid response / missing data";
+        const error = new Error("[BiliNetwork] " + stage + ": code=" + code + " " + message);
+        error.biliCode = code;
+        error.biliStop = typeof code === "number" && code !== 0;
+        throw error;
+    }
+    console.log("[BiliNetwork] " + stage + ": code=0");
+    return body;
+}
+function biliCandidates(stream) {
+    if (!stream)
+        return [];
+    const backupA = Array.isArray(stream.backupUrl) ? stream.backupUrl : [];
+    const backupB = Array.isArray(stream.backup_url) ? stream.backup_url : [];
+    const values = [stream.baseUrl, stream.base_url, stream.url].concat(backupA, backupB);
+    const result = [];
+    values.forEach(function (value) {
+        if (typeof value !== "string")
+            return;
+        const url = value.indexOf("//") === 0 ? "https:" + value : value;
+        if (/^https?:\/\//i.test(url) && result.indexOf(url) < 0)
+            result.push(url);
+    });
+    return result;
+}
+function biliHost(url) {
+    const match = url.match(/^https?:\/\/([^/?#]+)/i);
+    return match ? match[1] : "unknown";
+}
+async function biliProbe(url, requestHeaders) {
+    try {
+        const response = await axios_1.default.head(url, {
+            headers: requestHeaders,
+            timeout: BILI_PROBE_TIMEOUT_MS,
+            validateStatus: function () { return true; },
+        });
+        const contentType = String((response.headers || {})["content-type"] || "");
+        const plausibleMedia = !contentType ||
+            /^(audio\/|video\/|application\/octet-stream)/i.test(contentType);
+        const ok = response.status >= 200 && response.status < 300 && plausibleMedia;
+        console.log("[BiliNetwork] CDN HEAD " + biliHost(url) +
+            ": HTTP " + response.status + (plausibleMedia ? "" : " non-media"));
+        return ok;
+    }
+    catch (error) {
+        console.log("[BiliNetwork] CDN HEAD " + biliHost(url) +
+            ": " + biliNetworkReason(error));
+        return false;
+    }
+}
+async function biliSelectCandidate(candidates, requestHeaders) {
+    if (!candidates.length)
+        throw new Error("[BiliNetwork] no media URL in response");
+    let chosen = candidates[0];
+    if (BILI_CHECK_CDN && !(await biliProbe(chosen, requestHeaders))) {
+        const backups = candidates.slice(1, 4);
+        const results = await Promise.all(backups.map(function (url) {
+            return biliProbe(url, requestHeaders);
+        }));
+        const index = results.indexOf(true);
+        if (index >= 0) {
+            chosen = backups[index];
         }
-        : {
-            aid: aid,
-        };
-    const cidRes = (await axios_1.default.get("https://api.bilibili.com/x/web-interface/view?%s", {
-        headers: headers,
-        params: params,
-    })).data;
-    return cidRes;
+        else {
+            console.log("[BiliNetwork] HEAD inconclusive; retaining primary for native GET");
+        }
+    }
+    console.log("[BiliNetwork] selected CDN: " + biliHost(chosen));
+    return chosen;
+}
+function biliReadJsonAssignment(html, name) {
+    const marker = new RegExp("\\bwindow\\s*\\.\\s*" + name + "\\s*=\\s*", "g");
+    let match;
+    while ((match = marker.exec(html))) {
+        const start = marker.lastIndex;
+        if (html[start] !== "{")
+            continue;
+        let depth = 0, inString = false, escaped = false;
+        for (let i = start; i < html.length; ++i) {
+            const ch = html[i];
+            if (inString) {
+                if (escaped)
+                    escaped = false;
+                else if (ch === "\\")
+                    escaped = true;
+                else if (ch === '"')
+                    inString = false;
+            }
+            else if (ch === '"') {
+                inString = true;
+            }
+            else if (ch === "{" || ch === "[") {
+                depth += 1;
+            }
+            else if (ch === "}" || ch === "]") {
+                depth -= 1;
+                if (depth === 0) {
+                    try {
+                        return JSON.parse(html.slice(start, i + 1));
+                    }
+                    catch (_) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    return null;
+}
+function biliStop(message) {
+    const error = new Error("[BiliNetwork] " + message);
+    error.biliStop = true;
+    return error;
+}
+function biliVideoKey(item) {
+    if (typeof item.bvid === "string" && /^BV[a-zA-Z0-9]{10}$/.test(item.bvid)) {
+        return item.bvid;
+    }
+    if (item.aid && /^\d+$/.test(String(item.aid)))
+        return "av" + item.aid;
+    throw biliStop("video: missing or invalid bvid/aid");
+}
+function biliHasStream(data) {
+    return !!(data && ((data.dash && Array.isArray(data.dash.audio) &&
+        data.dash.audio.some(function (s) { return biliCandidates(s).length > 0; })) ||
+        (Array.isArray(data.durl) && data.durl.length === 1 &&
+            biliCandidates(data.durl[0]).length > 0)));
+}
+async function biliReadVideoPage(item, pageNumber) {
+    const key = biliVideoKey(item);
+    const page = pageNumber || 1;
+    const url = "https://www.bilibili.com/video/" + key + "/";
+    let response;
+    try {
+        response = await axios_1.default.get(url, {
+            params: page > 1 ? { p: page } : {},
+            headers: Object.assign({}, biliApiHeaders(item), {
+                accept: "text/html,application/xhtml+xml",
+            }),
+            timeout: BILI_API_TIMEOUT_MS,
+        });
+    }
+    catch (error) {
+        throw new Error("[BiliNetwork] webpage: " + biliNetworkReason(error));
+    }
+    if (typeof response.data !== "string") {
+        throw new Error("[BiliNetwork] webpage: expected HTML");
+    }
+    const state = biliReadJsonAssignment(response.data, "__INITIAL_STATE__");
+    const risk = biliReadJsonAssignment(response.data, "_riskdata_");
+    if (risk && risk.v_voucher) {
+        throw biliStop("webpage: verification required; open this video in a browser");
+    }
+    if (state && state.error && state.error.trueCode) {
+        throw biliStop("webpage: content unavailable, code=" + state.error.trueCode);
+    }
+    const video = state && (state.videoData || state.videoInfo);
+    if (!video || !video.cid) {
+        throw new Error("[BiliNetwork] webpage: missing video metadata");
+    }
+    const identityMatches = key.indexOf("BV") === 0
+        ? video.bvid === key : String(video.aid) === key.slice(2);
+    if (!identityMatches)
+        throw biliStop("webpage: video identity mismatch");
+    if (video.is_upower_exclusive || (video.rights &&
+        (video.rights.pay || video.rights.arc_pay || video.rights.ugc_pay))) {
+        throw biliStop("webpage: paid/supporter-only video is not supported");
+    }
+    const pages = Array.isArray(video.pages) ? video.pages : [];
+    const entry = pages.find(function (p, index) {
+        return Number(p.page || index + 1) === page;
+    });
+    const pageCid = entry ? entry.cid : (page === 1 ? video.cid : null);
+    const embedded = biliReadJsonAssignment(response.data, "__playinfo__");
+    if (embedded && typeof embedded.code === "number" && embedded.code !== 0) {
+        throw biliStop("webpage-playinfo: content unavailable, code=" + embedded.code);
+    }
+    let playInfo = embedded && (embedded.code === undefined || embedded.code === 0)
+        ? embedded.data : null;
+    if (playInfo && playInfo.cid && String(playInfo.cid) !== String(pageCid)) {
+        playInfo = null;
+    }
+    if (page > 1 && playInfo &&
+        (!playInfo.cid || String(playInfo.cid) !== String(pageCid))) {
+        playInfo = null;
+    }
+    console.log("[BiliNetwork] webpage: metadata OK, embedded audio=" +
+        (biliHasStream(playInfo) ? "yes" : "no"));
+    return { video, pageCid, playInfo, page };
+}
+async function biliGetPages(item) {
+    const body = await biliRequest("pagelist", "/x/player/pagelist", Object.assign(item.bvid ? { bvid: item.bvid } : { aid: item.aid }, { jsonp: "jsonp" }), item);
+    if (!Array.isArray(body.data) || !body.data.length || !body.data[0].cid) {
+        throw new Error("[BiliNetwork] pagelist: no parts");
+    }
+    return body.data;
+}
+async function getCid(bvid, aid) {
+    const item = { bvid, aid };
+    let reason;
+    try {
+        const page = await biliReadVideoPage(item, 1);
+        const video = Object.assign({}, page.video);
+        if (!Array.isArray(video.pages) || !video.pages.length) {
+            video.pages = [{ cid: video.cid, page: 1, part: video.title,
+                    duration: video.duration }];
+        }
+        return { code: 0, data: video };
+    }
+    catch (error) {
+        if (error.biliStop)
+            throw error;
+        reason = error.message;
+    }
+    try {
+        const pages = await biliGetPages(item);
+        return { code: 0, data: { bvid, aid, cid: pages[0].cid, pages } };
+    }
+    catch (error) {
+        throw new Error(reason + " | " + error.message);
+    }
+}
+let biliWbiKey = null;
+let biliWbiKeyTime = 0;
+async function biliSignPlayParams(params, item) {
+    if (!biliWbiKey || Date.now() - biliWbiKeyTime > 10 * 60 * 1000) {
+        let response;
+        try {
+            response = await axios_1.default.get("https://api.bilibili.com/x/web-interface/nav", {
+                headers: biliApiHeaders(item), timeout: BILI_API_TIMEOUT_MS,
+            });
+        }
+        catch (error) {
+            throw new Error("[BiliNetwork] wbi-nav: " + biliNetworkReason(error));
+        }
+        const data = response.data && response.data.data;
+        const keys = data && data.wbi_img;
+        function extractKey(url) {
+            const match = typeof url === "string" &&
+                url.match(/\/([0-9a-f]{32})\.[a-zA-Z0-9]+(?:\?.*)?$/i);
+            return match ? match[1] : null;
+        }
+        const imgKey = keys && extractKey(keys.img_url);
+        const subKey = keys && extractKey(keys.sub_url);
+        if (!imgKey || !subKey) {
+            throw new Error("[BiliNetwork] wbi-nav: missing signing keys");
+        }
+        biliWbiKey = getMixinKey(imgKey + subKey);
+        biliWbiKeyTime = Date.now();
+    }
+    const values = Object.assign({}, params, { wts: Math.floor(Date.now() / 1000) });
+    const signed = {};
+    Object.keys(values).sort().forEach(function (key) {
+        signed[key] = String(values[key]).replace(/[!'()*]/g, "");
+    });
+    const query = Object.keys(signed).map(function (key) {
+        return encodeURIComponent(key) + "=" + encodeURIComponent(signed[key]);
+    }).join("&");
+    signed.w_rid = CryptoJs.MD5(query + biliWbiKey).toString();
+    return signed;
+}
+async function biliResolvePlayInfo(item) {
+    let cid = item.cid;
+    let pageInfo = null;
+    const reasons = [];
+    try {
+        pageInfo = await biliReadVideoPage(item, 1);
+        if (!cid)
+            cid = pageInfo.pageCid;
+        if (cid && String(cid) !== String(pageInfo.pageCid)) {
+            const pages = Array.isArray(pageInfo.video.pages) ? pageInfo.video.pages : [];
+            const index = pages.findIndex(function (p) {
+                return String(p.cid) === String(cid);
+            });
+            if (index >= 0) {
+                pageInfo = await biliReadVideoPage(item, Number(pages[index].page || index + 1));
+            }
+        }
+    }
+    catch (error) {
+        if (error.biliStop)
+            throw error;
+        reasons.push(error.message);
+    }
+    if (pageInfo && cid && String(cid) === String(pageInfo.pageCid) &&
+        biliHasStream(pageInfo.playInfo)) {
+        console.log("[BiliNetwork] source: embedded webpage audio");
+        return pageInfo.playInfo;
+    }
+    if (!cid) {
+        try {
+            cid = (await biliGetPages(item))[0].cid;
+        }
+        catch (error) {
+            if (error.biliStop)
+                throw error;
+            reasons.push(error.message);
+        }
+    }
+    if (!cid)
+        throw new Error(reasons.join(" | ") || "[BiliNetwork] missing cid");
+    const params = Object.assign(item.bvid ? { bvid: item.bvid } : { aid: item.aid }, { cid, fnval: 16 });
+    try {
+        const body = await biliRequest("playurl", "/x/player/playurl", params, item);
+        if (biliHasStream(body.data))
+            return body.data;
+        reasons.push("[BiliNetwork] playurl: no audio stream");
+    }
+    catch (error) {
+        if (error.biliStop)
+            throw error;
+        reasons.push(error.message);
+    }
+    try {
+        const signed = await biliSignPlayParams(params, item);
+        const body = await biliRequest("wbi-playurl", "/x/player/wbi/playurl", signed, item);
+        if (biliHasStream(body.data))
+            return body.data;
+        reasons.push("[BiliNetwork] wbi-playurl: no audio stream");
+    }
+    catch (error) {
+        if (error.biliStop)
+            throw error;
+        reasons.push(error.message);
+    }
+    throw new Error(reasons.join(" | "));
 }
 function durationToSec(duration) {
     if (typeof duration === "number") {
         return duration;
     }
     if (typeof duration === "string") {
-        var dur = duration.split(":");
+        const dur = duration.split(":");
         return dur.reduce(function (prev, curr) {
             return 60 * prev + +curr;
         }, 0);
@@ -39,7 +412,7 @@ function durationToSec(duration) {
     return 0;
 }
 const searchHeaders = {
-    "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/89.0.4389.90 Safari/537.36 Edg/89.0.774.63",
+    "user-agent": UA,
     accept: "application/json, text/plain, */*",
     "accept-encoding": "gzip, deflate, br",
     origin: "https://search.bilibili.com",
@@ -49,24 +422,15 @@ const searchHeaders = {
     referer: "https://search.bilibili.com/",
     "accept-language": "zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6",
 };
-async function getCookie() {
-    if (!cookie) {
-        cookie = (await axios_1.default.get("https://api.bilibili.com/x/frontend/finger/spi", {
-            headers: {
-                "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 13_2_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/13.0.3 Mobile/15E148 Safari/604.1 Edg/114.0.0.0",
-            },
-        })).data.data;
-    }
-}
 const pageSize = 20;
 async function searchBase(keyword, page, searchType) {
     await getCookie();
     const params = {
         context: "",
-        page: page,
+        page,
         order: "",
         page_size: pageSize,
-        keyword: keyword,
+        keyword,
         duration: "",
         tids_1: "",
         tids_2: "",
@@ -80,8 +444,8 @@ async function searchBase(keyword, page, searchType) {
         dynamic_offset: 0,
     };
     const res = (await axios_1.default.get("https://api.bilibili.com/x/web-interface/search/type", {
-        headers: Object.assign(Object.assign({}, searchHeaders), { cookie: `buvid3=${cookie.b_3};buvid4=${cookie.b_4}` }),
-        params: params,
+        headers: Object.assign(Object.assign({}, searchHeaders), { cookie: getCookieString() }),
+        params,
     })).data;
     return res.data;
 }
@@ -243,7 +607,7 @@ async function getWWebId(id) {
     }
     const html = (await axios_1.default.get("https://space.bilibili.com/" + id, {
         headers: {
-            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/89.0.4389.90 Safari/537.36 Edg/89.0.774.63",
+            "user-agent": UA,
         }
     })).data;
     const $ = load(html);
@@ -255,7 +619,7 @@ async function getWWebId(id) {
 }
 async function getArtistWorks(artistItem, page, type) {
     const queryHeaders = {
-        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/89.0.4389.90 Safari/537.36 Edg/89.0.774.63",
+        "user-agent": UA,
         accept: "*/*",
         "accept-encoding": "gzip, deflate, br, zstd",
         origin: "https://space.bilibili.com",
@@ -284,10 +648,9 @@ async function getArtistWorks(artistItem, page, type) {
     };
     const w_rid = await getRid(params);
     const res = (await axios_1.default.get("https://api.bilibili.com/x/space/wbi/arc/search", {
-        headers: Object.assign(Object.assign({}, queryHeaders), { cookie: `buvid3=${cookie.b_3};buvid4=${cookie.b_4}` }),
+        headers: Object.assign(Object.assign({}, queryHeaders), { cookie: getCookieString() }),
         params: Object.assign(Object.assign({}, params), { w_rid }),
     })).data;
-    console.log(res);
     const resultData = res.data;
     const albums = resultData.list.vlist.map(formatMedia);
     return {
@@ -296,61 +659,39 @@ async function getArtistWorks(artistItem, page, type) {
     };
 }
 async function getMediaSource(musicItem, quality) {
-    var _a;
-    let cid = musicItem.cid;
-    if (!cid) {
-        cid = (await getCid(musicItem.bvid, musicItem.aid)).data.cid;
+    const data = await biliResolvePlayInfo(musicItem);
+    const audios = data.dash && Array.isArray(data.dash.audio)
+        ? data.dash.audio.filter(function (audio) {
+            return audio && biliCandidates(audio).length > 0;
+        }).slice().sort(function (a, b) {
+            return (Number(a.bandwidth) || 0) - (Number(b.bandwidth) || 0);
+        }) : [];
+    let candidates;
+    if (audios.length) {
+        const ranks = { low: 0, standard: 1, high: 2 };
+        const requested = Object.prototype.hasOwnProperty.call(ranks, quality)
+            ? ranks[quality] : audios.length - 1;
+        const selected = audios[Math.min(requested, audios.length - 1)];
+        candidates = biliCandidates(selected);
+        console.log("[BiliNetwork] audio representations: " + audios.length);
     }
-    const _params = musicItem.bvid
-        ? {
-            bvid: musicItem.bvid,
-        }
-        : {
-            aid: musicItem.aid,
-        };
-    const res = (await axios_1.default.get("https://api.bilibili.com/x/player/playurl", {
-        headers: headers,
-        params: Object.assign(Object.assign({}, _params), { cid: cid, fnval: 16 }),
-    })).data;
-    let url;
-    if (res.data.dash) {
-        const audios = res.data.dash.audio;
-        audios.sort((a, b) => a.bandwidth - b.bandwidth);
-        switch (quality) {
-            case "low":
-                url = audios[0].baseUrl;
-                break;
-            case "standard":
-                url = audios[1].baseUrl;
-                break;
-            case "high":
-                url = audios[2].baseUrl;
-                break;
-            case "super":
-                url = audios[3].baseUrl;
-                break;
-        }
+    else if (Array.isArray(data.durl) && data.durl.length === 1) {
+        candidates = biliCandidates(data.durl[0]);
+    }
+    else if (Array.isArray(data.durl) && data.durl.length > 1) {
+        throw new Error("[BiliNetwork] segmented durl requires player support");
     }
     else {
-        url = res.data.durl[0].url;
+        throw new Error("[BiliNetwork] playurl: no audio stream");
     }
-    const hostUrl = url.substring(url.indexOf("/") + 2);
-    const _headers = {
-        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/89.0.4389.90 Safari/537.36 Edg/89.0.774.63",
-        accept: "*/*",
-        host: hostUrl.substring(0, hostUrl.indexOf("/")),
-        "accept-encoding": "gzip, deflate, br",
-        connection: "keep-alive",
-        referer: "https://www.bilibili.com/video/".concat((_a = (musicItem.bvid !== null && musicItem.bvid !== undefined
-            ? musicItem.bvid
-            : musicItem.aid)) !== null && _a !== void 0 ? _a : ""),
-    };
+    const requestHeaders = biliMediaHeaders(musicItem);
     return {
-        url: url,
-        headers: _headers,
+        url: await biliSelectCandidate(candidates, requestHeaders),
+        headers: requestHeaders,
     };
 }
 async function getTopLists() {
+    await getCookie();
     const precious = {
         title: "入站必刷",
         data: [
@@ -366,9 +707,7 @@ async function getTopLists() {
         data: [],
     };
     const weeklyRes = await axios_1.default.get("https://api.bilibili.com/x/web-interface/popular/series/list", {
-        headers: {
-            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
-        },
+        headers: Object.assign(Object.assign({}, headers), { cookie: getCookieString() }),
     });
     weekly.data = weeklyRes.data.data.list.slice(0, 8).map((e) => ({
         id: `popular/series/one?number=${e.number}`,
@@ -461,10 +800,12 @@ async function getTopLists() {
     return [weekly, precious, board];
 }
 async function getTopListDetail(topListItem) {
+    var _a;
+    await getCookie();
     const res = await axios_1.default.get(`https://api.bilibili.com/x/web-interface/${topListItem.id}`, {
-        headers: Object.assign(Object.assign({}, headers), { referer: "https://www.bilibili.com/" }),
+        headers: Object.assign(Object.assign({}, headers), { referer: "https://www.bilibili.com/", cookie: getCookieString() }),
     });
-    return Object.assign(Object.assign({}, topListItem), { musicList: res.data.data.list.map(formatMedia) });
+    return Object.assign(Object.assign({}, topListItem), { musicList: (((_a = res.data.data) === null || _a === void 0 ? void 0 : _a.list) || []).map(formatMedia) });
 }
 async function importMusicSheet(urlLike) {
     var _a, _b, _c, _d;
@@ -541,10 +882,10 @@ async function getMusicComments(musicItem) {
 module.exports = {
     platform: "bilibili",
     appVersion: ">=0.0",
-    version: "0.2.3",
+    version: "0.3.4-android.1",
+    srcUrl: "https://raw.githubusercontent.com/hongxiang-zhao/MusicFreePlugins/master/dist/bilibili/index.js",
     author: "猫头猫",
-    cacheControl: "no-cache",
-    srcUrl: "https://gitee.com/maotoumao/MusicFreePlugins/raw/v0.1/dist/bilibili/index.js",
+    cacheControl: "no-store",
     primaryKey: ["id", "aid", "bvid", "cid"],
     hints: {
         importMusicSheet: [

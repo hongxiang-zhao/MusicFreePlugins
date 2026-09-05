@@ -1,196 +1,412 @@
 "use strict";
-Object.defineProperty(exports, "__esModule", { value: true });
-const axios_1 = require("axios");
+const axiosModule = require("axios");
+const axios = axiosModule.default || axiosModule;
+const TIMEOUT = 15000;
+const WEB_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15";
+const VISION_UA = "com.google.visionos.youtube/1.04(RealityDevice17,1; U; CPU visionOS 26_6_0 like Mac OS X; US)";
+const searchStates = Object.create(null);
+function textOf(value) {
+    if (typeof value === "string")
+        return value;
+    if (!value)
+        return "";
+    return value.simpleText || (value.runs || []).map(function (run) { return run.text || ""; }).join("");
+}
+function shortReason(value) {
+    return String(value || "未知错误").replace(/https?:\/\/\S+/gi, "[URL]").replace(/[\r\n]+/g, " ").slice(0, 220);
+}
+async function request(config, stage) {
+    try {
+        return await axios(Object.assign({ timeout: TIMEOUT }, config));
+    }
+    catch (error) {
+        const status = error && error.response && error.response.status;
+        const code = error && error.code;
+        throw new Error(stage + (status ? " HTTP " + status : code === "ECONNABORTED" || code === "ETIMEDOUT" ? " 请求超时" : " 网络请求失败"));
+    }
+}
+async function postJSON(url, body, headers, stage) {
+    const response = await request({
+        method: "post", url: url, headers: Object.assign({ "content-type": "application/json" }, headers),
+        data: JSON.stringify(body), responseType: "json"
+    }, stage);
+    let data = response.data;
+    if (typeof data === "string") {
+        try {
+            data = JSON.parse(data.replace(/^\)\]\}'\s*/, ""));
+        }
+        catch (_) {
+            throw new Error(stage + " 返回了非 JSON 内容");
+        }
+    }
+    if (!data || typeof data !== "object")
+        throw new Error(stage + " 返回为空");
+    if (data.error)
+        throw new Error(stage + "：" + shortReason(data.error.message || data.error.code));
+    return data;
+}
 function formatMusicItem(item) {
-    var _a, _b, _c, _d, _e, _f, _g;
+    const thumbnails = item.thumbnail && item.thumbnail.thumbnails || [];
     return {
         id: item.videoId,
-        title: (_b = (_a = item.title.runs) === null || _a === void 0 ? void 0 : _a[0]) === null || _b === void 0 ? void 0 : _b.text,
-        artist: (_d = (_c = item.ownerText.runs) === null || _c === void 0 ? void 0 : _c[0]) === null || _d === void 0 ? void 0 : _d.text,
-        artwork: (_g = (_f = (_e = item === null || item === void 0 ? void 0 : item.thumbnail) === null || _e === void 0 ? void 0 : _e.thumbnails) === null || _f === void 0 ? void 0 : _f[0]) === null || _g === void 0 ? void 0 : _g.url,
+        title: textOf(item.title),
+        artist: textOf(item.ownerText || item.longBylineText || item.shortBylineText),
+        artwork: thumbnails.length ? thumbnails[thumbnails.length - 1].url : undefined
     };
 }
-let lastQuery;
-let musicContinToken;
-async function searchMusic(query, page) {
-    if (query !== lastQuery || page === 1) {
-        musicContinToken = undefined;
-    }
-    lastQuery = query;
-    let data = JSON.stringify({
-        context: {
-            client: {
-                hl: "zh-CN",
-                gl: "US",
-                deviceMake: "",
-                deviceModel: "",
-                userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36 Edg/119.0.0.0,gzip(gfe)",
-                clientName: "WEB",
-                clientVersion: "2.20231121.08.00",
-                osName: "Windows",
-                osVersion: "10.0",
-                platform: "DESKTOP",
-                userInterfaceTheme: "USER_INTERFACE_THEME_LIGHT",
-                browserName: "Edge Chromium",
-                browserVersion: "119.0.0.0",
-                acceptHeader: "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
-                screenWidthPoints: 1358,
-                screenHeightPoints: 1012,
-                screenPixelDensity: 1,
-                screenDensityFloat: 1.2395833730697632,
-                utcOffsetMinutes: 480,
-                memoryTotalKbytes: "8000000",
-                mainAppWebInfo: {
-                    pwaInstallabilityStatus: "PWA_INSTALLABILITY_STATUS_UNKNOWN",
-                    webDisplayMode: "WEB_DISPLAY_MODE_BROWSER",
-                    isWebNativeShareAvailable: true,
-                },
-                timeZone: "Asia/Shanghai",
-            },
-            user: {
-                lockedSafetyMode: false,
-            },
-            request: {
-                useSsl: true,
-                internalExperimentFlags: [],
-            },
-        },
-        query: musicContinToken ? undefined : query,
-        continuation: musicContinToken || undefined,
+function collectSearch(contents, output) {
+    (contents || []).forEach(function (item) {
+        if (item.videoRenderer && item.videoRenderer.videoId)
+            output.items.push(formatMusicItem(item.videoRenderer));
+        if (item.itemSectionRenderer)
+            collectSearch(item.itemSectionRenderer.contents, output);
+        if (item.richItemRenderer && item.richItemRenderer.content)
+            collectSearch([item.richItemRenderer.content], output);
+        const endpoint = item.continuationItemRenderer && item.continuationItemRenderer.continuationEndpoint;
+        if (endpoint && endpoint.continuationCommand)
+            output.token = endpoint.continuationCommand.token;
     });
-    var config = {
-        method: "post",
-        url: "https://www.youtube.com/youtubei/v1/search?prettyPrint=false",
-        headers: {
-            "Content-Type": "text/plain",
-        },
-        data: data,
-    };
-    const response = (await (0, axios_1.default)(config)).data;
-    const contents = response.contents.twoColumnSearchResultsRenderer.primaryContents
-        .sectionListRenderer.contents;
-    const isEndItem = contents.find((it) => {
-        var _a, _b, _c;
-        return ((_c = (_b = (_a = it.continuationItemRenderer) === null || _a === void 0 ? void 0 : _a.continuationEndpoint) === null || _b === void 0 ? void 0 : _b.continuationCommand) === null || _c === void 0 ? void 0 : _c.request) === "CONTINUATION_REQUEST_TYPE_SEARCH";
-    });
-    if (isEndItem) {
-        musicContinToken =
-            isEndItem.continuationItemRenderer.continuationEndpoint
-                .continuationCommand.token;
-    }
-    const musicData = contents.find((it) => it.itemSectionRenderer)
-        .itemSectionRenderer.contents;
-    let resultMusicData = [];
-    for (let i = 0; i < musicData.length; ++i) {
-        if (musicData[i].videoRenderer) {
-            resultMusicData.push(formatMusicItem(musicData[i].videoRenderer));
-        }
-    }
-    return {
-        isEnd: !isEndItem,
-        data: resultMusicData,
-    };
 }
 async function search(query, page, type) {
-    if (type === "music") {
-        return await searchMusic(query, page);
-    }
-}
-let cacheMediaSource = {
-    id: null,
-    urls: {},
-};
-function getQuality(label) {
-    if (label === "small") {
-        return "standard";
-    }
-    else if (label === "tiny") {
-        return "low";
-    }
-    else if (label === "medium") {
-        return "high";
-    }
-    else if (label === "large") {
-        return "super";
-    }
-    else {
-        return "standard";
-    }
-}
-async function getMediaSource(musicItem, quality) {
-    var _a, _b;
-    if (musicItem.id === cacheMediaSource.id) {
-        return {
-            url: cacheMediaSource.urls[quality],
-        };
-    }
-    cacheMediaSource = {
-        id: null,
-        urls: {},
-    };
-    const data = {
+    if (type !== "music")
+        return { isEnd: true, data: [] };
+    query = String(query || "");
+    page = Number(page) || 1;
+    const state = page > 1 ? searchStates[query] : { tokens: Object.create(null) };
+    if (page > 1 && (!state || !state.tokens[page]))
+        return { isEnd: true, data: [] };
+    if (state.lastPage === page)
+        return state.lastResult;
+    const body = {
         context: {
-            client: {
-                screenWidthPoints: 689,
-                screenHeightPoints: 963,
-                screenPixelDensity: 1,
-                utcOffsetMinutes: 120,
-                hl: "en",
-                gl: "GB",
-                remoteHost: "1.1.1.1",
-                deviceMake: "",
-                deviceModel: "",
-                userAgent: "com.google.android.apps.youtube.music/6.14.50 (Linux; U; Android 13; GB) gzip",
-                clientName: "ANDROID_MUSIC",
-                clientVersion: "6.14.50",
-                osName: "Android",
-                osVersion: "13",
-                originalUrl: "https://www.youtube.com/tv?is_account_switch=1&hrld=1&fltor=1",
-                theme: "CLASSIC",
-                platform: "MOBILE",
-                clientFormFactor: "UNKNOWN_FORM_FACTOR",
-                webpSupport: false,
-                timeZone: "Europe/Amsterdam",
-                acceptHeader: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-            },
-            user: { enableSafetyMode: false },
-            request: {
-                internalExperimentFlags: [],
-                consistencyTokenJars: [],
-            },
-        },
-        contentCheckOk: true,
-        racyCheckOk: true,
-        video_id: musicItem.id,
+            client: { clientName: "WEB", clientVersion: "2.20260708.00.00", hl: "zh-CN", gl: "US", utcOffsetMinutes: 0 },
+            user: { lockedSafetyMode: false }, request: { useSsl: true, internalExperimentFlags: [] }
+        }
     };
-    var config = {
-        method: "post",
-        url: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-        headers: {
-            "Content-Type": "application/json",
+    if (page > 1)
+        body.continuation = state.tokens[page];
+    else
+        body.query = query;
+    const result = await postJSON("https://www.youtube.com/youtubei/v1/search?prettyPrint=false", body, { "user-agent": WEB_UA }, "YouTube 搜索");
+    const output = { items: [], token: undefined };
+    const main = result.contents && (result.contents.twoColumnSearchResultsRenderer || result.contents.singleColumnSearchResultsRenderer);
+    const primary = main && (main.primaryContents || main);
+    if (primary && primary.sectionListRenderer)
+        collectSearch(primary.sectionListRenderer.contents, output);
+    (result.onResponseReceivedCommands || []).concat(result.onResponseReceivedActions || [], result.onResponseReceivedEndpoints || []).forEach(function (command) {
+        const action = command.appendContinuationItemsAction || command.reloadContinuationItemsCommand;
+        if (action)
+            collectSearch(action.continuationItems, output);
+    });
+    if (result.continuationContents && result.continuationContents.sectionListContinuation) {
+        const section = result.continuationContents.sectionListContinuation;
+        collectSearch(section.contents, output);
+        const next = (section.continuations || []).find(function (it) { return it.nextContinuationData; });
+        if (next)
+            output.token = next.nextContinuationData.continuation;
+    }
+    if (!searchStates[query] && Object.keys(searchStates).length >= 8)
+        delete searchStates[Object.keys(searchStates)[0]];
+    state.tokens[page + 1] = output.token;
+    const pageKeys = Object.keys(state.tokens).map(Number).sort(function (a, b) { return a - b; });
+    while (pageKeys.length > 100)
+        delete state.tokens[pageKeys.shift()];
+    const seen = Object.create(null);
+    const pageResult = { isEnd: !output.token, data: output.items.filter(function (item) {
+            if (seen[item.id])
+                return false;
+            seen[item.id] = true;
+            return true;
+        }) };
+    state.lastPage = page;
+    state.lastResult = pageResult;
+    searchStates[query] = state;
+    return pageResult;
+}
+function nonce(length) {
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let result = "";
+    for (let i = 0; i < length; i++)
+        result += alphabet[Math.floor(Math.random() * alphabet.length)];
+    return result;
+}
+function clientContext() {
+    return {
+        client: {
+            clientName: "VISIONOS", clientVersion: "1.04", clientScreen: "WATCH", platform: "MOBILE",
+            deviceMake: "Apple", deviceModel: "RealityDevice17,1", osName: "visionOS", osVersion: "26.6.0.23O770",
+            hl: "en", gl: "US", utcOffsetMinutes: 0
         },
-        data: JSON.stringify(data),
+        request: { internalExperimentFlags: [], useSsl: true }, user: { lockedSafetyMode: false }
     };
-    const result = (await (0, axios_1.default)(config)).data;
-    const formats = (_a = result.streamingData.formats) !== null && _a !== void 0 ? _a : [];
-    const adaptiveFormats = (_b = result.streamingData.adaptiveFormats) !== null && _b !== void 0 ? _b : [];
-    [...formats, ...adaptiveFormats].forEach((it) => {
-        const q = getQuality(it.quality);
-        if (q && it.url && !cacheMediaSource.urls[q]) {
-            cacheMediaSource.urls[q] = it.url;
+}
+async function visionPlayer(videoId) {
+    const context = clientContext();
+    const headers = { "user-agent": VISION_UA, "X-Goog-Api-Format-Version": "2" };
+    const visitor = await postJSON("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false", { context: context }, headers, "YouTube 会话");
+    const visitorData = visitor.responseContext && visitor.responseContext.visitorData;
+    if (typeof visitorData !== "string" || !visitorData)
+        throw new Error("YouTube 未返回 visitorData");
+    context.client.visitorData = visitorData;
+    const cpn = nonce(16);
+    const player = await postJSON("https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false&t=" + nonce(12) + "&id=" + videoId, { context: context, videoId: videoId, cpn: cpn, contentCheckOk: true, racyCheckOk: true }, headers, "YouTube 播放接口");
+    return { player: player, cpn: cpn, headers: { "user-agent": VISION_UA } };
+}
+function parseAssignedJSON(html, marker) {
+    let from = 0;
+    for (let attempt = 0; attempt < 12; attempt++) {
+        const index = html.indexOf(marker, from);
+        if (index < 0)
+            break;
+        from = index + marker.length;
+        const tail = html.slice(from, from + 60);
+        const assignment = /^(?:["']\])?\s*=\s*\{/.exec(tail);
+        if (!assignment)
+            continue;
+        const start = from + assignment[0].lastIndexOf("{");
+        let depth = 0, inString = false, escaped = false;
+        for (let i = start; i < html.length; i++) {
+            const char = html[i];
+            if (inString) {
+                if (escaped)
+                    escaped = false;
+                else if (char === "\\")
+                    escaped = true;
+                else if (char === '"')
+                    inString = false;
+            }
+            else if (char === '"')
+                inString = true;
+            else if (char === "{")
+                depth++;
+            else if (char === "}" && --depth === 0) {
+                try {
+                    return JSON.parse(html.slice(start, i + 1));
+                }
+                catch (_) {
+                    break;
+                }
+            }
+        }
+    }
+    return null;
+}
+async function watchPlayer(videoId) {
+    const headers = { "user-agent": WEB_UA, referer: "https://www.youtube.com/" };
+    const response = await request({ method: "get", url: "https://www.youtube.com/watch?v=" + videoId + "&hl=en",
+        headers: headers, responseType: "text" }, "YouTube 网页备用接口");
+    const player = parseAssignedJSON(String(response.data || ""), "ytInitialPlayerResponse");
+    if (!player)
+        throw new Error("YouTube 网页未包含播放器数据（可能需要登录或验证）");
+    return { player: player, cpn: null, headers: headers };
+}
+function checkedPlayer(player, videoId) {
+    const status = player && player.playabilityStatus;
+    if (!status || status.status !== "OK") {
+        const renderer = status && status.errorScreen && status.errorScreen.playerErrorMessageRenderer;
+        const reason = status && (status.reason || textOf(renderer && renderer.reason) || (status.messages || []).join("; "));
+        throw new Error("YouTube " + (status && status.status || "NO_STATUS") + "：" + shortReason(reason));
+    }
+    if (!player.videoDetails || player.videoDetails.videoId !== videoId)
+        throw new Error("YouTube 返回的视频 ID 不匹配");
+    if (!player.streamingData)
+        throw new Error("YouTube 返回 OK 但没有播放地址");
+    return player.streamingData;
+}
+function mediaURL(value, base) {
+    try {
+        const url = base ? new URL(value, base) : new URL(value);
+        const host = url.hostname.toLowerCase();
+        if (url.protocol !== "https:" || url.username || url.password)
+            return null;
+        if (!(host === "googlevideo.com" || host.endsWith(".googlevideo.com") || host === "youtube.com" || host.endsWith(".youtube.com")))
+            return null;
+        if (url.searchParams.has("n") || /\/n\//.test(url.pathname))
+            return null;
+        return url;
+    }
+    catch (_) {
+        return null;
+    }
+}
+function appendParameter(url, key, value) {
+    const fragmentIndex = url.indexOf("#");
+    const base = fragmentIndex < 0 ? url : url.slice(0, fragmentIndex);
+    return base + (base.indexOf("?") < 0 ? "?" : "&") + encodeURIComponent(key) + "=" + encodeURIComponent(value);
+}
+function formatURL(format, cpn) {
+    if (format.drmFamilies && format.drmFamilies.length || format.drmTrackType)
+        return null;
+    let raw = format.url;
+    if (!raw && (format.signatureCipher || format.cipher)) {
+        const fields = new URL("https://www.youtube.com/?" + (format.signatureCipher || format.cipher)).searchParams;
+        if (fields.get("s"))
+            return null;
+        raw = fields.get("url");
+        const signature = fields.get("sig") || fields.get("signature");
+        if (raw && signature)
+            raw = appendParameter(raw, fields.get("sp") || "signature", signature);
+    }
+    const parsed = raw && mediaURL(raw);
+    if (!parsed)
+        return null;
+    const expire = Number(parsed.searchParams.get("expire"));
+    if (expire && expire * 1000 <= Date.now() + 30000)
+        return null;
+    if (cpn && !parsed.searchParams.has("cpn"))
+        raw = appendParameter(raw, "cpn", cpn);
+    if (cpn && parsed.searchParams.has("cpn") && parsed.searchParams.get("cpn") !== cpn)
+        return null;
+    return raw;
+}
+function defaultAudioTrack(formats) {
+    const defaults = formats.filter(function (it) { return it.audioTrack && it.audioTrack.audioIsDefault; });
+    if (defaults.length)
+        return defaults;
+    const unlabelled = formats.filter(function (it) { return !it.audioTrack; });
+    if (unlabelled.length)
+        return unlabelled;
+    if (!formats.length)
+        return formats;
+    const firstId = formats[0].audioTrack && formats[0].audioTrack.id;
+    return formats.filter(function (it) { return it.audioTrack && it.audioTrack.id === firstId; });
+}
+function bitrate(format) {
+    return Number(format.averageBitrate || format.bitrate) || 0;
+}
+function chooseAudio(formats, quality) {
+    let choices = defaultAudioTrack(formats);
+    const natural = choices.filter(function (it) { return !it.isDrc; });
+    if (natural.length)
+        choices = natural;
+    choices = choices.slice().sort(function (a, b) {
+        return bitrate(a) - bitrate(b) || Number(/^audio\/mp4/.test(a.mimeType || "")) - Number(/^audio\/mp4/.test(b.mimeType || ""));
+    });
+    if (!choices.length)
+        return null;
+    if (quality === "low" || quality === "standard" || !["high", "super"].includes(quality)) {
+        const target = quality === "low" ? 64000 : 128000;
+        const fitting = choices.filter(function (it) { return bitrate(it) <= target * 1.08; });
+        return fitting.length ? fitting[fitting.length - 1] : choices[0];
+    }
+    return choices[choices.length - 1];
+}
+function hlsAttributes(line) {
+    const result = Object.create(null);
+    const pattern = /([A-Z0-9-]+)=("[^"]*"|[^,]*)/g;
+    let match;
+    while ((match = pattern.exec(line)))
+        result[match[1]] = match[2].replace(/^"|"$/g, "");
+    return result;
+}
+async function hlsSource(raw, headers, quality) {
+    const master = mediaURL(raw);
+    if (!master)
+        throw new Error("HLS 地址需要额外签名或无效");
+    const response = await request({ method: "get", url: raw, headers: headers, responseType: "text" }, "YouTube HLS 播放列表");
+    const content = String(response.data || "").trim();
+    if (content.indexOf("#EXTM3U") !== 0)
+        throw new Error("HLS 接口未返回播放列表");
+    const lines = content.split(/\r?\n/).map(function (line) { return line.trim(); });
+    let audio = [], variants = [];
+    lines.forEach(function (line, index) {
+        if (line.indexOf("#EXT-X-MEDIA:") === 0) {
+            const attrs = hlsAttributes(line);
+            if (attrs.TYPE === "AUDIO" && attrs.URI)
+                audio.push(attrs);
+        }
+        if (line.indexOf("#EXT-X-STREAM-INF:") === 0) {
+            const attrs = hlsAttributes(line);
+            let next = index + 1;
+            while (next < lines.length && !lines[next])
+                next++;
+            if (lines[next] && lines[next][0] !== "#") {
+                attrs.URI = lines[next];
+                variants.push(attrs);
+            }
         }
     });
-    return {
-        url: cacheMediaSource.urls[quality],
-    };
+    function usable(attrs) {
+        const parsed = mediaURL(attrs.URI, raw);
+        if (!parsed || !/\.m3u8$/i.test(parsed.pathname))
+            return false;
+        attrs.resolved = parsed.href;
+        return true;
+    }
+    audio = audio.filter(usable);
+    if (audio.length) {
+        const preferred = audio.filter(function (it) { return it.DEFAULT === "YES"; });
+        return { url: (preferred[0] || audio[0]).resolved, headers: headers };
+    }
+    variants = variants.filter(usable);
+    const audioOnly = variants.filter(function (it) { return /mp4a|opus/i.test(it.CODECS || "") && !/avc|av01|hvc|hev|vp0?9/i.test(it.CODECS || ""); });
+    if (audioOnly.length) {
+        const selected = chooseAudio(audioOnly.map(function (it) { return { url: it.resolved, mimeType: "audio/mp4", bitrate: Number(it["AVERAGE-BANDWIDTH"] || it.BANDWIDTH) }; }), quality);
+        return { url: selected.url, headers: headers };
+    }
+    const muxed = variants.filter(function (it) { return /mp4a|opus|vorbis/i.test(it.CODECS || ""); })
+        .sort(function (a, b) { return Number(a.BANDWIDTH || 0) - Number(b.BANDWIDTH || 0); });
+    if (muxed.length)
+        return { url: muxed[0].resolved, headers: headers };
+    if (!variants.length && /\.m3u8$/i.test(master.pathname) && lines.some(function (line) { return line.indexOf("#EXTINF:") === 0; })) {
+        return { url: raw, headers: headers };
+    }
+    throw new Error("HLS 没有安卓可识别的音频播放列表");
+}
+async function sourceFromPlayer(result, videoId, quality) {
+    const data = checkedPlayer(result.player, videoId);
+    const all = (data.adaptiveFormats || []).concat(data.formats || []);
+    const audio = all.filter(function (it) { return /^audio\//i.test(it.mimeType || ""); }).map(function (format) {
+        const url = formatURL(format, result.cpn);
+        return url ? Object.assign({}, format, { url: url }) : null;
+    }).filter(Boolean);
+    const selected = chooseAudio(audio, quality);
+    if (selected)
+        return { url: selected.url, headers: result.headers };
+    if (data.hlsManifestUrl) {
+        try {
+            return await hlsSource(data.hlsManifestUrl, result.headers, quality);
+        }
+        catch (error) {
+            result.hlsError = shortReason(error.message);
+        }
+    }
+    const muxed = (data.formats || []).filter(function (it) {
+        return /^video\//i.test(it.mimeType || "") && /mp4a|opus|vorbis/i.test(it.mimeType || "");
+    }).map(function (format) {
+        const url = formatURL(format, result.cpn);
+        return url ? Object.assign({}, format, { url: url }) : null;
+    }).filter(Boolean).sort(function (a, b) { return bitrate(a) - bitrate(b); });
+    if (muxed.length)
+        return { url: muxed[0].url, headers: result.headers };
+    throw new Error(result.hlsError || "无可用音轨：地址可能需要 JS 签名、n 解密或额外会话验证");
+}
+async function getMediaSource(musicItem, quality) {
+    const videoId = String(musicItem && musicItem.id || "");
+    if (!/^[A-Za-z0-9_-]{11}$/.test(videoId))
+        throw new Error("YouTube 视频 ID 无效，请重新搜索该歌曲");
+    const errors = [];
+    try {
+        return await sourceFromPlayer(await visionPlayer(videoId), videoId, quality);
+    }
+    catch (error) {
+        errors.push("播放接口：" + shortReason(error.message));
+    }
+    try {
+        return await sourceFromPlayer(await watchPlayer(videoId), videoId, quality);
+    }
+    catch (error) {
+        errors.push("网页备用：" + shortReason(error.message));
+    }
+    throw new Error("YouTube 播放失败（" + videoId + "）。" + errors.join("；"));
 }
 module.exports = {
     platform: "Youtube",
-    author: '猫头猫',
-    version: "0.0.1",
+    author: "猫头猫 / 本地播放修复",
+    version: "0.1.2-android.1",
+    srcUrl: "https://raw.githubusercontent.com/hongxiang-zhao/MusicFreePlugins/master/dist/youtube/index.js",
     supportedSearchType: ["music"],
-    srcUrl: "https://gitee.com/maotoumao/MusicFreePlugins/raw/v0.1/dist/youtube/index.js",
-    cacheControl: "no-cache",
-    search,
-    getMediaSource,
+    cacheControl: "no-store",
+    search: search,
+    getMediaSource: getMediaSource
 };

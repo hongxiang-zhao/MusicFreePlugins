@@ -12,6 +12,7 @@
   },
   "include": [
     "./types/*",
-    "./plugins/*/index.ts"
+    "./plugins/*/index.ts",
+    "./plugins/*/index.js"
   ]
 }

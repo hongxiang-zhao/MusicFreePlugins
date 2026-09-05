@@ -5,7 +5,7 @@
   "main": "dist/plugin.js",
   "scripts": {
     "serve": "http-server .",
-    "build": "tsc & node ./scripts/generate.js",
+    "build": "tsc && node ./scripts/generate.js",
     "publish": "git checkout master & git merge v0.1 & git push & git checkout v0.1 & git push",
     "test-kugou": "ts-node -T ./plugins/kugou/index.ts",
     "test-navidrome": "ts-node -T ./plugins/navidrome/index.ts",
@@ -15,15 +15,16 @@
     "test-qq": "ts-node -T ./plugins/qq/index.ts",
     "test-qianqian": "ts-node -T ./plugins/qianqian/index.ts",
     "test-netease": "ts-node -T ./plugins/netease/index.ts",
-    "test-bilibili": "ts-node -T ./plugins/bilibili/index.ts",
+    "test-bilibili": "node ./plugins/bilibili/index.js",
     "test-maoerfm": "ts-node -T ./plugins/maoerfm/index.ts",
     "test-kuaishou": "ts-node -T ./plugins/kuaishou/index.ts",
     "test-yinyuetai": "ts-node -T ./plugins/yinyuetai/index.ts",
-    "test-youtube": "ts-node -T ./plugins/youtube/index.ts",
+    "test-youtube": "node ./plugins/youtube/index.js",
     "test-xmly": "ts-node -T ./plugins/xmly/index.ts",
     "test-suno": "ts-node -T ./plugins/suno/index.ts",
     "test-udio": "ts-node -T ./plugins/udio/index.ts",
-    "test-wxmp3": "ts-node -T ./plugins/wxmp3/index.ts"
+    "test-wxmp3": "ts-node -T ./plugins/wxmp3/index.ts",
+    "test:playback": "node ./test/playback/bilibili-android.cjs && node ./test/playback/youtube-android.cjs && node ./test/playback/bilibili-ios.cjs && node ./test/playback/youtube-ios.cjs"
   },
   "keywords": [],
   "author": {

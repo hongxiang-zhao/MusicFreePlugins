@@ -1,0 +1,15 @@
+{
+  "desc": "MusicFree iOS 插件订阅：仅适用于 iOS，请勿与安卓订阅混用。",
+  "plugins": [
+    {
+      "name": "bilibili",
+      "url": "https://raw.githubusercontent.com/hongxiang-zhao/MusicFreePlugins/master/ios/bilibili.js",
+      "version": "0.3.4-ios.1"
+    },
+    {
+      "name": "Youtube",
+      "url": "https://raw.githubusercontent.com/hongxiang-zhao/MusicFreePlugins/master/ios/youtube.js",
+      "version": "0.1.2-ios.1"
+    }
+  ]
+}
