@@ -27,8 +27,114 @@ function getCookieString() {
     return `buvid3=${cookie.b_3};buvid4=${cookie.b_4}`;
 }
 const BILI_API_TIMEOUT_MS = 15000;
-const BILI_PROBE_TIMEOUT_MS = 5000;
-const BILI_CHECK_CDN = true;
+const BILI_RESOLVE_MS = 8800;
+const biliDiagHistory = [];
+let biliDiagSequence = 0;
+const biliDiagStages = Object.freeze({
+    page: "视频页面",
+    pagelist: "分 P 列表",
+    playurl: "播放接口",
+    wbi: "签名播放接口",
+    audio: "音轨",
+    probe: "媒体普通 GET",
+    rangeProbe: "媒体 Range GET",
+    durl: "单段媒体",
+    handoff: "插件已返回音源",
+    fail: "插件解析失败",
+});
+const biliDiagReasons = Object.freeze({
+    timeout: "超时",
+    network: "网络错误",
+    denied: "服务拒绝访问",
+    empty: "没有媒体地址",
+    inconclusive: "结果不确定",
+    media: "收到媒体响应头",
+    unusable: "响应不可用",
+    plain: "普通 GET",
+    ranged: "Range 起播",
+    other: "其他错误",
+});
+function biliDiagStart(item, quality) {
+    const raw = item && typeof item.title === "string" ? item.title.trim() : "";
+    const sensitive = /:\/\/|[?&;][^ ]{0,40}=|[A-Za-z_-][\w.-]*\s*=[^= ]|\b(?:cookie|token|sign|sessdata|bili_jct)\s*[:=]|[A-Za-z\d_-]{35}/i;
+    const title = raw && !sensitive.test(raw) ? raw.replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 70) : "曲目";
+    const attempt = {
+        id: ++biliDiagSequence,
+        title: title,
+        quality: ["low", "standard", "high", "super"].includes(quality) ? quality : "",
+        started: Date.now(),
+        events: [],
+    };
+    biliDiagHistory.unshift(attempt);
+    if (biliDiagHistory.length > 6)
+        biliDiagHistory.pop();
+    return attempt;
+}
+function biliDiagStep(attempt, stage, detail) {
+    if (!attempt || !Object.prototype.hasOwnProperty.call(biliDiagStages, stage))
+        return;
+    detail = detail || {};
+    const fields = [];
+    if (Number.isInteger(detail.http) && detail.http >= 100 && detail.http <= 599) {
+        fields.push("HTTP " + detail.http);
+    }
+    if (Number.isSafeInteger(detail.code))
+        fields.push("接口码 " + detail.code);
+    if (Number.isSafeInteger(detail.count) && detail.count >= 0)
+        fields.push(detail.count + " 个");
+    if (Object.prototype.hasOwnProperty.call(biliDiagReasons, detail.reason)) {
+        fields.push(biliDiagReasons[detail.reason]);
+    }
+    if (typeof detail.host === "string" && /^(?:[a-z\d-]{1,63}\.)+[a-z]{2,24}$/i.test(detail.host)) {
+        fields.push(detail.host.slice(0, 128));
+    }
+    attempt.events.push({ label: biliDiagStages[stage], info: fields.join(" · "), at: Date.now() });
+    if (attempt.events.length > 12)
+        attempt.events.shift();
+}
+function biliDiagIsRow(item) {
+    return !!item && typeof item.id === "string" && item.id.startsWith("bili:playback-diagnostic:");
+}
+function biliDiagSearch(keyword, page, type) {
+    if (type !== "music" || typeof keyword !== "string" || !/^播放诊断(?:\s*\d+)?$/u.test(keyword))
+        return null;
+    const result = { isEnd: true, data: [] };
+    if (page > 1)
+        return result;
+    function row(id, title, artist) {
+        return { id: "bili:playback-diagnostic:" + id, platform: "bilibili", title: title, artist: artist };
+    }
+    function clock(ms) {
+        const t = new Date(ms);
+        return [t.getHours(), t.getMinutes(), t.getSeconds()].map(n => ("0" + n).slice(-2)).join(":");
+    }
+    if (!biliDiagHistory.length) {
+        result.data.push(row("empty", "本次尚无播放记录", "点播一首歌后，回到此页下拉刷新"));
+    }
+    biliDiagHistory.forEach(attempt => {
+        const group = "#" + attempt.id;
+        const when = clock(attempt.started);
+        const events = attempt.events;
+        const status = events.length ? events[events.length - 1].label : "开始解析";
+        result.data.push(row(attempt.id, group + " " + attempt.title, [when, attempt.quality, status].filter(Boolean).join(" · ")));
+        events.forEach((event, index) => {
+            const seconds = ((event.at - attempt.started) / 1000).toFixed(1);
+            result.data.push(row(attempt.id + ":" + index, group + " +" + seconds + "s " + event.label, event.info || when));
+        });
+    });
+    return result;
+}
+function biliTimeout(attempt, limit) {
+    if (!attempt)
+        return BILI_API_TIMEOUT_MS;
+    const remaining = attempt.started + BILI_RESOLVE_MS - Date.now();
+    if (remaining <= 0) {
+        const error = new Error("[BiliNetwork] playback resolution timed out");
+        error.code = "ETIMEDOUT";
+        throw error;
+    }
+    return Math.min(limit, remaining);
+}
 function biliMediaHeaders(item) {
     const videoId = item.bvid || (item.aid ? "av" + item.aid : "");
     return {
@@ -39,14 +145,10 @@ function biliMediaHeaders(item) {
     };
 }
 function biliApiHeaders(item) {
-    const result = Object.assign({}, biliMediaHeaders(item), {
+    return Object.assign({}, biliMediaHeaders(item), {
         origin: "https://www.bilibili.com",
         accept: "application/json, text/plain, */*",
     });
-    const anonymousCookie = getCookieString();
-    if (anonymousCookie)
-        result.cookie = anonymousCookie;
-    return result;
 }
 function biliNetworkReason(error) {
     if (error && error.response)
@@ -56,16 +158,25 @@ function biliNetworkReason(error) {
     }
     return error && error.code ? String(error.code) : "network error";
 }
-async function biliRequest(stage, path, params, item) {
+function biliDiagHTTPFailure(attempt, stage, error) {
+    const status = error && error.response && error.response.status;
+    biliDiagStep(attempt, stage, status ? { http: status } :
+        { reason: biliNetworkReason(error) === "timeout" ? "timeout" : "network" });
+}
+async function biliRequest(stage, path, params, item, attempt) {
+    const label = stage === "wbi-playurl" ? "wbi" : stage;
+    biliDiagStep(attempt, label);
     let response;
     try {
         response = await axios_1.default.get("https://api.bilibili.com" + path, {
             params,
             headers: biliApiHeaders(item),
-            timeout: BILI_API_TIMEOUT_MS,
+            withCredentials: false,
+            timeout: biliTimeout(attempt, 3200),
         });
     }
     catch (error) {
+        biliDiagHTTPFailure(attempt, label, error);
         throw new Error("[BiliNetwork] " + stage + ": " + biliNetworkReason(error));
     }
     const body = response.data;
@@ -74,6 +185,7 @@ async function biliRequest(stage, path, params, item) {
         const message = body && typeof body.message === "string"
             ? body.message.slice(0, 180) : "invalid response / missing data";
         const error = new Error("[BiliNetwork] " + stage + ": code=" + code + " " + message);
+        biliDiagStep(attempt, label, { code: code });
         error.biliCode = code;
         error.biliStop = typeof code === "number" && code !== 0;
         throw error;
@@ -101,46 +213,74 @@ function biliHost(url) {
     const match = url.match(/^https?:\/\/([^/?#]+)/i);
     return match ? match[1] : "unknown";
 }
-async function biliProbe(url, requestHeaders) {
-    try {
-        const response = await axios_1.default.head(url, {
-            headers: requestHeaders,
-            timeout: BILI_PROBE_TIMEOUT_MS,
-            validateStatus: function () { return true; },
-        });
-        const contentType = String((response.headers || {})["content-type"] || "");
-        const plausibleMedia = !contentType ||
-            /^(audio\/|video\/|application\/octet-stream)/i.test(contentType);
-        const ok = response.status >= 200 && response.status < 300 && plausibleMedia;
-        console.log("[BiliNetwork] CDN HEAD " + biliHost(url) +
-            ": HTTP " + response.status + (plausibleMedia ? "" : " non-media"));
-        return ok;
-    }
-    catch (error) {
-        console.log("[BiliNetwork] CDN HEAD " + biliHost(url) +
-            ": " + biliNetworkReason(error));
-        return false;
-    }
+function biliProbe(url, headers, timeout, attempt) {
+    return new Promise(function (resolve) {
+        let xhr;
+        let settled = false;
+        const ranged = !!headers.Range;
+        function finish(ok, status) {
+            if (settled)
+                return;
+            settled = true;
+            clearTimeout(timer);
+            if (xhr) {
+                xhr.onreadystatechange = null;
+                xhr.onerror = xhr.ontimeout = null;
+                try {
+                    xhr.abort();
+                }
+                catch (_) { }
+            }
+            biliDiagStep(attempt, ranged ? "rangeProbe" : "probe", { host: biliHost(url), http: status, reason: ok ? "media" : status ? "unusable" : "inconclusive" });
+            resolve(ok);
+        }
+        const timer = setTimeout(function () { finish(false); }, timeout);
+        try {
+            xhr = new XMLHttpRequest();
+            xhr.open("GET", url, true);
+            xhr.withCredentials = false;
+            xhr.timeout = timeout;
+            xhr.responseType = "blob";
+            for (const key of Object.keys(headers))
+                xhr.setRequestHeader(key, headers[key]);
+            xhr.onreadystatechange = function () {
+                if (settled || xhr.readyState < 2 || !xhr.status)
+                    return;
+                const status = xhr.status;
+                const type = (xhr.getResponseHeader("content-type") || "").trim();
+                const range = xhr.getResponseHeader("content-range") || "";
+                const media = /^(audio\/|video\/|(?:application|binary)\/(?:octet-stream|mp4)\b)/i.test(type);
+                const fromStart = status === 206 && /^bytes\s+0-\d+\/(?:\d+|\*)$/i.test(range);
+                finish((status === 200 && media) || (fromStart && (media || !type)), status);
+            };
+            xhr.onerror = xhr.ontimeout = function () { finish(false); };
+            xhr.send();
+        }
+        catch (_) {
+            finish(false);
+        }
+    });
 }
-async function biliSelectCandidate(candidates, requestHeaders) {
+async function biliSelectCandidate(candidates, headers, attempt) {
     if (!candidates.length)
         throw new Error("[BiliNetwork] no media URL in response");
-    let chosen = candidates[0];
-    if (BILI_CHECK_CDN && !(await biliProbe(chosen, requestHeaders))) {
-        const backups = candidates.slice(1, 4);
-        const results = await Promise.all(backups.map(function (url) {
-            return biliProbe(url, requestHeaders);
-        }));
+    const urls = candidates.slice(0, 4);
+    const rangedHeaders = Object.assign({}, headers, { Range: "bytes=0-" });
+    for (const mediaHeaders of [headers, rangedHeaders]) {
+        const remaining = attempt.started + BILI_RESOLVE_MS - Date.now();
+        if (remaining < 150)
+            break;
+        const timeout = Math.min(1300, mediaHeaders === headers ? Math.floor(remaining / 2) : remaining);
+        const results = await Promise.all(urls.map(url => biliProbe(url, mediaHeaders, timeout, attempt)));
         const index = results.indexOf(true);
         if (index >= 0) {
-            chosen = backups[index];
-        }
-        else {
-            console.log("[BiliNetwork] HEAD inconclusive; retaining primary for native GET");
+            biliDiagStep(attempt, "handoff", { host: biliHost(urls[index]),
+                reason: mediaHeaders === headers ? "plain" : "ranged" });
+            return { url: urls[index], headers: mediaHeaders };
         }
     }
-    console.log("[BiliNetwork] selected CDN: " + biliHost(chosen));
-    return chosen;
+    biliDiagStep(attempt, "handoff", { host: biliHost(urls[0]), reason: "inconclusive" });
+    return { url: urls[0], headers: rangedHeaders };
 }
 function biliReadJsonAssignment(html, name) {
     const marker = new RegExp("\\bwindow\\s*\\.\\s*" + name + "\\s*=\\s*", "g");
@@ -200,7 +340,8 @@ function biliHasStream(data) {
         (Array.isArray(data.durl) && data.durl.length === 1 &&
             biliCandidates(data.durl[0]).length > 0)));
 }
-async function biliReadVideoPage(item, pageNumber) {
+async function biliReadVideoPage(item, pageNumber, attempt) {
+    biliDiagStep(attempt, "page");
     const key = biliVideoKey(item);
     const page = pageNumber || 1;
     const url = "https://www.bilibili.com/video/" + key + "/";
@@ -211,10 +352,12 @@ async function biliReadVideoPage(item, pageNumber) {
             headers: Object.assign({}, biliApiHeaders(item), {
                 accept: "text/html,application/xhtml+xml",
             }),
-            timeout: BILI_API_TIMEOUT_MS,
+            withCredentials: false,
+            timeout: biliTimeout(attempt, 3200),
         });
     }
     catch (error) {
+        biliDiagHTTPFailure(attempt, "page", error);
         throw new Error("[BiliNetwork] webpage: " + biliNetworkReason(error));
     }
     if (typeof response.data !== "string") {
@@ -262,8 +405,8 @@ async function biliReadVideoPage(item, pageNumber) {
         (biliHasStream(playInfo) ? "yes" : "no"));
     return { video, pageCid, playInfo, page };
 }
-async function biliGetPages(item) {
-    const body = await biliRequest("pagelist", "/x/player/pagelist", Object.assign(item.bvid ? { bvid: item.bvid } : { aid: item.aid }, { jsonp: "jsonp" }), item);
+async function biliGetPages(item, attempt) {
+    const body = await biliRequest("pagelist", "/x/player/pagelist", Object.assign(item.bvid ? { bvid: item.bvid } : { aid: item.aid }, { jsonp: "jsonp" }), item, attempt);
     if (!Array.isArray(body.data) || !body.data.length || !body.data[0].cid) {
         throw new Error("[BiliNetwork] pagelist: no parts");
     }
@@ -296,15 +439,17 @@ async function getCid(bvid, aid) {
 }
 let biliWbiKey = null;
 let biliWbiKeyTime = 0;
-async function biliSignPlayParams(params, item) {
+async function biliSignPlayParams(params, item, attempt) {
     if (!biliWbiKey || Date.now() - biliWbiKeyTime > 10 * 60 * 1000) {
         let response;
         try {
             response = await axios_1.default.get("https://api.bilibili.com/x/web-interface/nav", {
-                headers: biliApiHeaders(item), timeout: BILI_API_TIMEOUT_MS,
+                headers: biliApiHeaders(item), withCredentials: false,
+                timeout: biliTimeout(attempt, 2200),
             });
         }
         catch (error) {
+            biliDiagHTTPFailure(attempt, "wbi", error);
             throw new Error("[BiliNetwork] wbi-nav: " + biliNetworkReason(error));
         }
         const data = response.data && response.data.data;
@@ -317,6 +462,7 @@ async function biliSignPlayParams(params, item) {
         const imgKey = keys && extractKey(keys.img_url);
         const subKey = keys && extractKey(keys.sub_url);
         if (!imgKey || !subKey) {
+            biliDiagStep(attempt, "wbi", { reason: "empty" });
             throw new Error("[BiliNetwork] wbi-nav: missing signing keys");
         }
         biliWbiKey = getMixinKey(imgKey + subKey);
@@ -333,12 +479,12 @@ async function biliSignPlayParams(params, item) {
     signed.w_rid = CryptoJs.MD5(query + biliWbiKey).toString();
     return signed;
 }
-async function biliResolvePlayInfo(item) {
+async function biliResolvePlayInfo(item, attempt) {
     let cid = item.cid;
     let pageInfo = null;
     const reasons = [];
     try {
-        pageInfo = await biliReadVideoPage(item, 1);
+        pageInfo = await biliReadVideoPage(item, 1, attempt);
         if (!cid)
             cid = pageInfo.pageCid;
         if (cid && String(cid) !== String(pageInfo.pageCid)) {
@@ -347,7 +493,7 @@ async function biliResolvePlayInfo(item) {
                 return String(p.cid) === String(cid);
             });
             if (index >= 0) {
-                pageInfo = await biliReadVideoPage(item, Number(pages[index].page || index + 1));
+                pageInfo = await biliReadVideoPage(item, Number(pages[index].page || index + 1), attempt);
             }
         }
     }
@@ -363,7 +509,7 @@ async function biliResolvePlayInfo(item) {
     }
     if (!cid) {
         try {
-            cid = (await biliGetPages(item))[0].cid;
+            cid = (await biliGetPages(item, attempt))[0].cid;
         }
         catch (error) {
             if (error.biliStop)
@@ -375,7 +521,7 @@ async function biliResolvePlayInfo(item) {
         throw new Error(reasons.join(" | ") || "[BiliNetwork] missing cid");
     const params = Object.assign(item.bvid ? { bvid: item.bvid } : { aid: item.aid }, { cid, fnval: 16 });
     try {
-        const body = await biliRequest("playurl", "/x/player/playurl", params, item);
+        const body = await biliRequest("playurl", "/x/player/playurl", params, item, attempt);
         if (biliHasStream(body.data))
             return body.data;
         reasons.push("[BiliNetwork] playurl: no audio stream");
@@ -386,8 +532,8 @@ async function biliResolvePlayInfo(item) {
         reasons.push(error.message);
     }
     try {
-        const signed = await biliSignPlayParams(params, item);
-        const body = await biliRequest("wbi-playurl", "/x/player/wbi/playurl", signed, item);
+        const signed = await biliSignPlayParams(params, item, attempt);
+        const body = await biliRequest("wbi-playurl", "/x/player/wbi/playurl", signed, item, attempt);
         if (biliHasStream(body.data))
             return body.data;
         reasons.push("[BiliNetwork] wbi-playurl: no audio stream");
@@ -659,7 +805,24 @@ async function getArtistWorks(artistItem, page, type) {
     };
 }
 async function getMediaSource(musicItem, quality) {
-    const data = await biliResolvePlayInfo(musicItem);
+    if (biliDiagIsRow(musicItem))
+        return null;
+    const attempt = biliDiagStart(musicItem, quality);
+    try {
+        return await biliResolveMedia(musicItem, quality, attempt);
+    }
+    catch (error) {
+        let reason = "other";
+        if (error.biliStop)
+            reason = "denied";
+        else if (Date.now() - attempt.started >= BILI_RESOLVE_MS)
+            reason = "timeout";
+        biliDiagStep(attempt, "fail", { code: error.biliCode, reason: reason });
+        throw error;
+    }
+}
+async function biliResolveMedia(musicItem, quality, attempt) {
+    const data = await biliResolvePlayInfo(musicItem, attempt);
     const audios = data.dash && Array.isArray(data.dash.audio)
         ? data.dash.audio.filter(function (audio) {
             return audio && biliCandidates(audio).length > 0;
@@ -673,10 +836,12 @@ async function getMediaSource(musicItem, quality) {
             ? ranks[quality] : audios.length - 1;
         const selected = audios[Math.min(requested, audios.length - 1)];
         candidates = biliCandidates(selected);
+        biliDiagStep(attempt, "audio", { count: audios.length });
         console.log("[BiliNetwork] audio representations: " + audios.length);
     }
     else if (Array.isArray(data.durl) && data.durl.length === 1) {
         candidates = biliCandidates(data.durl[0]);
+        biliDiagStep(attempt, "durl");
     }
     else if (Array.isArray(data.durl) && data.durl.length > 1) {
         throw new Error("[BiliNetwork] segmented durl requires player support");
@@ -684,11 +849,7 @@ async function getMediaSource(musicItem, quality) {
     else {
         throw new Error("[BiliNetwork] playurl: no audio stream");
     }
-    const requestHeaders = biliMediaHeaders(musicItem);
-    return {
-        url: await biliSelectCandidate(candidates, requestHeaders),
-        headers: requestHeaders,
-    };
+    return biliSelectCandidate(candidates, biliMediaHeaders(musicItem), attempt);
 }
 async function getTopLists() {
     await getCookie();
@@ -882,7 +1043,7 @@ async function getMusicComments(musicItem) {
 module.exports = {
     platform: "bilibili",
     appVersion: ">=0.0",
-    version: "0.3.4-android.1",
+    version: "0.3.7-android.1",
     srcUrl: "https://raw.githubusercontent.com/hongxiang-zhao/MusicFreePlugins/master/dist/bilibili/index.js",
     author: "猫头猫",
     cacheControl: "no-store",
@@ -897,6 +1058,9 @@ module.exports = {
     },
     supportedSearchType: ["music", "album", "artist"],
     async search(keyword, page, type) {
+        const diagnostic = biliDiagSearch(keyword, page, type);
+        if (diagnostic)
+            return diagnostic;
         if (type === "album" || type === "music") {
             return await searchAlbum(keyword, page);
         }

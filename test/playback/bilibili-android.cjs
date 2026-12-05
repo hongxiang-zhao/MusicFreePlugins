@@ -12,23 +12,52 @@ const envelope = data => ({data:{code:0,data}});
 const html = (v=video(),p=audio(),extra='') => ({data:`<script>window.__INITIAL_STATE__=${JSON.stringify({videoData:v})};</script><script>window.__playinfo__=${JSON.stringify({code:0,data:p})};</script>${extra}`});
 const failHTTP = status => { throw {response:{status}}; };
 const nav = {data:{code:-101,data:{wbi_img:{img_url:'https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png',sub_url:'https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png'}}}};
-function fixture(get, head) {
+const media200 = {status: 200, headers: {'content-type': 'audio/mp4'}};
+const forbidden = {status: 403, headers: {'content-type': 'text/html'}};
+function lowerHeaders(headers) {
+  return Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v]));
+}
+function fixture(get, probe = () => media200) {
   const calls=[],logs=[],module={exports:{}};
   const axios={
-    get:async(url,config)=>{calls.push({method:'GET',url,config}); if(url.endsWith('/view'))throw Error('FORBIDDEN OLD VIEW'); return get ? get(url,config) : failHTTP(412);},
-    head:async(url,config)=>{calls.push({method:'HEAD',url,config});return head?head(url,config):{status:200,headers:{'content-type':'audio/mp4'}};}
+    get:async(url,config)=>{calls.push({method:'GET',url,config}); if(url.endsWith('/view'))throw Error('FORBIDDEN OLD VIEW'); return get ? get(url,config) : failHTTP(412);}
   };
   axios.default=axios;
-  const context=vm.createContext({module,exports:module.exports,URL,
+  class ProbeXHR {
+    constructor() {
+      this.headers = {};
+      this.withCredentials = true;
+    }
+    open(method, url) { this.method = method; this.url = url; }
+    setRequestHeader(key, value) { this.headers[key.toLowerCase()] = value; }
+    getResponseHeader(key) { return this.reply.headers[key.toLowerCase()] || null; }
+    abort() { this.abortedAt = this.readyState; }
+    send() {
+      calls.push({method: this.method, url: this.url, xhr: this});
+      this.reply = probe(this);
+      this.status = this.reply.status;
+      this.readyState = 2;
+      this.onreadystatechange();
+      if (!this.abortedAt) this.readyState = 4;
+    }
+  }
+  const modules = {
+    axios,
+    he: {decode: text => text},
+    dayjs: {unix: () => ({format: () => '2026-01-01'})},
+    'crypto-js': {MD5: text => crypto.createHash('md5').update(text).digest('hex')},
+    cheerio: {load() { throw Error('unexpected cheerio'); }},
+  };
+  const context=vm.createContext({module,exports:module.exports,URL,XMLHttpRequest:ProbeXHR,setTimeout,clearTimeout,
     console:{log:(...args)=>logs.push(args.join(' '))},
-    require:name=>name==='axios'?axios:name==='crypto-js'?{MD5:value=>({toString:()=>crypto.createHash('md5').update(value).digest('hex')})}:name==='cheerio'?{load(){throw Error('unexpected cheerio')}}:{}
+    require:name=>modules[name]
   });
   vm.runInContext(source,context);
   return {plugin:module.exports,context,calls,logs};
 }
 const isPage = u => u.startsWith('https://www.bilibili.com/video/');
 const isLegacy = u => u.endsWith('/x/player/playurl');
-const getCalls = f => f.calls.filter(c=>c.method==='GET');
+const getCalls = f => f.calls.filter(c=>c.method==='GET' && !c.xhr);
 let passed=0,failed=0;
 async function run(name,fn){try{await fn();passed++;console.log('PASS '+name);}catch(e){failed++;console.error('FAIL '+name+'\n'+e.stack);}}
 (async()=>{
@@ -138,13 +167,70 @@ async function run(name,fn){try{await fn();passed++;console.log('PASS '+name);}c
     const g=fixture(u=>isPage(u)?html(video(),null):failHTTP(412));
     await assert.rejects(g.plugin.getMediaSource({bvid},'high'),/playurl: HTTP 412.*wbi-nav: HTTP 412/);
   });
-  await run('CDN fallback preserves signed URL exactly, does not leak cookie or Host',async()=>{
-    const f=fixture(u=>isPage(u)?html(video(),{dash:{audio:[{base_url:base,backup_url:[backup]}]}}):failHTTP(412),u=>({status:u===base?403:200,headers:{'content-type':'audio/mp4'}}));
-    vm.runInContext('cookie={b_3:"anon3",b_4:"anon4"}',f.context);
-    const result=await f.plugin.getMediaSource({bvid},'high');
-    assert.equal(result.url,backup);assert.deepEqual(f.calls.filter(c=>c.method==='HEAD').map(c=>c.url),[base,backup]);
-    assert.equal(result.headers.cookie,undefined);assert.equal(result.headers.Host,undefined);assert.equal(result.headers.host,undefined);
-    assert(f.logs.every(l=>!l.includes('sign=')&&!l.includes('anon3')));
+  await run('search cookies stay out of playback; a plain GET selects the exact signed backup', async () => {
+    const f = fixture((url, config) => {
+      if (url.endsWith('/finger/spi')) return envelope({b_3: 'anon3', b_4: 'anon4'});
+      if (url.endsWith('/search/type')) {
+        assert.match(lowerHeaders(config.headers).cookie, /buvid3=anon3/);
+        return envelope({numResults: 1, result: [{bvid, title: 'Test song', duration: '01:00'}]});
+      }
+      if (isPage(url)) return failHTTP(412);
+      if (url.endsWith('/pagelist')) return envelope([{page: 1, cid: 101}]);
+      if (isLegacy(url)) return failHTTP(412);
+      if (url.endsWith('/nav')) return nav;
+      if (url.endsWith('/wbi/playurl')) return envelope({dash: {audio: [{base_url: base, backup_url: [backup]}]}});
+      throw Error('unexpected request: ' + url);
+    }, xhr => xhr.url === base ? forbidden : media200);
+    const search = await f.plugin.search('song', 1, 'music');
+    const playbackStart = f.calls.length;
+    const result = await f.plugin.getMediaSource(search.data[0], 'high');
+    assert.equal(result.url, backup);
+    for (const {config} of f.calls.slice(playbackStart).filter(c => !c.xhr)) {
+      assert.equal(config.withCredentials, false);
+      assert.equal(lowerHeaders(config.headers).cookie, undefined);
+    }
+    const probes = f.calls.filter(c => c.xhr).map(c => c.xhr);
+    assert.deepEqual(probes.map(xhr => xhr.url), [base, backup]);
+    for (const xhr of probes) {
+      assert.equal(xhr.method, 'GET');
+      assert.equal(xhr.abortedAt, 2);
+      assert.equal(xhr.withCredentials, false);
+      assert.equal(xhr.headers.range, undefined);
+      assert.equal(xhr.headers.cookie, undefined);
+    }
+    const headers = lowerHeaders(result.headers);
+    assert.equal(headers.cookie, undefined);
+    assert.equal(headers.host, undefined);
+    assert.equal(headers.range, undefined);
+    assert(f.logs.every(line => !line.includes('sign=') && !line.includes('anon3')));
+  });
+  await run('Range-only backup passes the matching headers to the player and keeps diagnostics local', async () => {
+    const data = {dash: {audio: [{baseUrl: base, backupUrl: [backup]}]}};
+    const f = fixture(() => html(video(), data), xhr => {
+      if (xhr.url === backup && xhr.headers.range === 'bytes=0-') {
+        return {status: 206, headers: {'content-type': 'audio/mp4', 'content-range': 'bytes 0-8191/8192'}};
+      }
+      return forbidden;
+    });
+    const result = await f.plugin.getMediaSource({bvid, title: 'Sensitive ?token=example'}, 'high');
+    assert.equal(result.url, backup);
+    const headers = lowerHeaders(result.headers);
+    assert.equal(headers.range, 'bytes=0-');
+    assert.ok(headers['user-agent']);
+    assert.equal(headers.referer, 'https://www.bilibili.com/video/' + bvid + '/');
+    const probes = f.calls.filter(c => c.xhr).map(c => c.xhr);
+    assert.deepEqual(probes.map(xhr => [xhr.url, xhr.headers.range]), [
+      [base, undefined], [backup, undefined], [base, 'bytes=0-'], [backup, 'bytes=0-'],
+    ]);
+    assert(probes.every(xhr => xhr.abortedAt === 2));
+    assert.deepEqual(probes[3].headers, headers);
+    const before = f.calls.length;
+    const report = await f.plugin.search('播放诊断 2', 1, 'music');
+    assert.equal(f.calls.length, before);
+    const output = JSON.stringify(report.data);
+    assert.match(output, /HTTP 206/);
+    assert.match(output, /插件已返回音源/);
+    assert.doesNotMatch(output, /token=example|sign=|deadline=1/);
   });
   await run('getAlbumInfo page blocked falls back to pagelist and keeps distinct part IDs',async()=>{
     const f=fixture(u=>isPage(u)?failHTTP(412):u.endsWith('/pagelist')?envelope(video().pages):failHTTP(412));

@@ -11,7 +11,7 @@
 
 | 系统 | 插件 | 版本 | 单独安装 |
 | --- | --- | --- | --- |
-| 安卓 | bilibili | 0.3.4-android.1 | [index.js](https://raw.githubusercontent.com/hongxiang-zhao/MusicFreePlugins/master/dist/bilibili/index.js) |
+| 安卓 | bilibili | 0.3.7-android.1 | [index.js](https://raw.githubusercontent.com/hongxiang-zhao/MusicFreePlugins/master/dist/bilibili/index.js) |
 | 安卓 | Youtube | 0.1.2-android.1 | [index.js](https://raw.githubusercontent.com/hongxiang-zhao/MusicFreePlugins/master/dist/youtube/index.js) |
 | iOS | bilibili | 0.3.4-ios.1 | [bilibili.js](https://raw.githubusercontent.com/hongxiang-zhao/MusicFreePlugins/master/ios/bilibili.js) |
 | iOS | Youtube | 0.1.2-ios.1 | [youtube.js](https://raw.githubusercontent.com/hongxiang-zhao/MusicFreePlugins/master/ios/youtube.js) |
@@ -21,6 +21,7 @@
 ## 修复内容
 
 - Bilibili：网页元数据与 CID、多分 P 校验、播放接口备用、请求头及 CDN 选择；iOS 额外优先 HTML5 MP4/AAC。
+- 安卓 Bilibili 在播放时单独请求音源，并检测主备线路对普通 GET 和 Range 请求的响应。在 MusicFree 1.0.0 中，可在 bilibili 的单曲搜索里输入 `播放诊断` 查看最近几次解析的状态。
 - YouTube：更新播放客户端与匿名会话请求，优先纯音频，修复音质选择和搜索翻页；iOS 只选适合 AVPlayer 的 AAC/MP4 或可确认编码的 AAC HLS。
 - 临时签名播放地址不持久缓存；保留错误阶段及服务器状态，方便排查。
 - Android 与 iOS 清单分开，安装时选择设备对应的版本。iOS 适配说明见 [ios/README.md](ios/README.md)。
