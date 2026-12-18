@@ -11,12 +11,20 @@
 
 | 系统 | 插件 | 版本 | 单独安装 |
 | --- | --- | --- | --- |
-| 安卓 | bilibili | 0.3.7-android.1 | [index.js](https://raw.githubusercontent.com/hongxiang-zhao/MusicFreePlugins/master/dist/bilibili/index.js) |
+| 安卓 | bilibili | 0.3.8-android.1 | [index.js](https://raw.githubusercontent.com/hongxiang-zhao/MusicFreePlugins/master/dist/bilibili/index.js) |
 | 安卓 | Youtube | 0.1.2-android.1 | [index.js](https://raw.githubusercontent.com/hongxiang-zhao/MusicFreePlugins/master/dist/youtube/index.js) |
 | iOS | bilibili | 0.3.4-ios.1 | [bilibili.js](https://raw.githubusercontent.com/hongxiang-zhao/MusicFreePlugins/master/ios/bilibili.js) |
 | iOS | Youtube | 0.1.2-ios.1 | [youtube.js](https://raw.githubusercontent.com/hongxiang-zhao/MusicFreePlugins/master/ios/youtube.js) |
 
 此前通过本地文件安装的版本没有在线更新地址，请用以上对应链接重新安装一次。此后这四份插件的更新地址均指向本仓库及各自系统版本。平台名仍为 `bilibili` / `Youtube`，保留歌单归属。
+
+## 安卓 Bilibili 搜索
+
+单曲使用 B 站网页综合搜索，按返回顺序展示普通视频。专辑保留视频分类搜索，歌手保留 UP 主搜索。登录后仍可能与浏览器的结果略有差异。
+
+默认可用游客搜索。如需登录，在「插件管理 → bilibili → 变量」中仅填写自己账号的 `SESSDATA` 值，保存后在单曲中搜索 `登录检查` 确认状态。登录凭据仅用于搜索和登录检查，播放保持匿名。
+
+`SESSDATA` 是敏感登录凭据。变量框会显示原文，请勿分享或截图。过期后需手动更新。清空并保存即可恢复游客模式，卸载插件前也请先清空。
 
 ## 修复内容
 

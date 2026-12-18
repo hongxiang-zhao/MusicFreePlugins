@@ -167,12 +167,81 @@ async function run(name,fn){try{await fn();passed++;console.log('PASS '+name);}c
     const g=fixture(u=>isPage(u)?html(video(),null):failHTTP(412));
     await assert.rejects(g.plugin.getMediaSource({bvid},'high'),/playurl: HTTP 412.*wbi-nav: HTTP 412/);
   });
+  await run('song search uses web combined groups in server order on every page', async () => {
+    const f = fixture((url, config) => {
+      if (url.endsWith('/finger/spi')) return envelope({b_3: 'anon3', b_4: 'anon4'});
+      if (url.endsWith('/nav')) return nav;
+      if (url.endsWith('/search/type')) {
+        return envelope({numResults: 0, result: []});
+      }
+      assert.equal(url, 'https://api.bilibili.com/x/web-interface/wbi/search/all/v2');
+      const p = config.params;
+      assert.equal(p.keyword, 'start');
+      assert.equal(p.search_type, undefined);
+      assert.match(p.w_rid, /^[a-f0-9]{32}$/);
+      assert.equal(lowerHeaders(config.headers).cookie, 'buvid3=anon3;buvid4=anon4');
+      return envelope({
+        page: Number(p.page), pagesize: 20, numPages: 50,
+        pageinfo: {video: {pages: 2, numResults: 21}},
+        result: [
+          {result_type: 'card', data: [{title: 'Ignore', aid: 4}]},
+          {result_type: 'video', data: p.page === '1' ? [
+            {type: 'video', title: '<em>First</em>', bvid},
+            {type: 'ketang', title: 'Course', aid: 42},
+            {type: 'video', title: 'Second', bvid: '', aid: 7},
+          ] : [{type: 'video', title: 'Third', aid: 8}]},
+        ],
+      });
+    });
+    assert.equal(f.plugin.platform, 'bilibili');
+    assert.deepEqual(Array.from(f.plugin.userVariables, v => v.key), ['SESSDATA']);
+    const first = await f.plugin.search('start', 1, 'music');
+    assert.deepEqual(Array.from(first.data, v => [v.title, v.id]), [['First', bvid], ['Second', 7]]);
+    assert.equal(first.isEnd, false);
+    const last = await f.plugin.search('start', 2, 'music');
+    assert.equal(last.data[0].title, 'Third');
+    assert.equal(last.isEnd, true);
+    for (const [type, category] of [['album', 'video'], ['artist', 'bili_user']]) {
+      await f.plugin.search('start', 1, type);
+      assert.equal(f.calls.at(-1).config.params.search_type, category);
+    }
+  });
+  await run('login check, invalid input, clearing and request failures do not expose credentials', async () => {
+    const marker = 'mock-session-for-tests';
+    let value = '';
+    const f = fixture((url, config) => {
+      if (url.endsWith('/finger/spi')) return failHTTP(503);
+      if (url.endsWith('/nav')) return config.headers.cookie ? envelope({isLogin: true}) : nav;
+      throw Object.assign(new Error(marker), {config});
+    });
+    f.context.env = {getUserVariables: () => ({SESSDATA: value})};
+    const check = async () => (await f.plugin.search('登录检查', 1, 'music')).data[0];
+    assert.equal((await check()).title, '游客模式');
+    value = marker + '; extra=header';
+    assert.equal((await check()).title, '填写格式有误');
+    assert.equal(f.calls.length, 0);
+    value = marker;
+    const row = await check();
+    assert.equal(row.title, '已登录');
+    assert.equal(f.calls[0].config.headers.cookie, 'SESSDATA=' + marker);
+    assert.equal(await f.plugin.getMediaSource(row, 'high'), null);
+    await assert.rejects(f.plugin.search('song', 1, 'music'),
+      e => !e.config && !e.message.includes(marker) && /无法连接/.test(e.message));
+    assert.equal(f.calls.at(-1).config.headers.cookie, 'SESSDATA=' + marker);
+    value = '';
+    await assert.rejects(f.plugin.search('song', 1, 'music'), /无法连接/);
+    assert.equal(f.calls.at(-1).config.headers.cookie, undefined);
+    assert(!JSON.stringify([row, f.logs]).includes(marker));
+  });
   await run('search cookies stay out of playback; a plain GET selects the exact signed backup', async () => {
     const f = fixture((url, config) => {
       if (url.endsWith('/finger/spi')) return envelope({b_3: 'anon3', b_4: 'anon4'});
-      if (url.endsWith('/search/type')) {
-        assert.match(lowerHeaders(config.headers).cookie, /buvid3=anon3/);
-        return envelope({numResults: 1, result: [{bvid, title: 'Test song', duration: '01:00'}]});
+      if (url.endsWith('/wbi/search/all/v2')) {
+        assert.equal(config.withCredentials, false);
+        assert.equal(lowerHeaders(config.headers).cookie, 'buvid3=anon3;buvid4=anon4; SESSDATA=mock-session-for-tests');
+        return envelope({numResults: 1, result: [
+          {result_type: 'video', data: [{bvid, title: 'Test song', duration: '01:00'}]},
+        ]});
       }
       if (isPage(url)) return failHTTP(412);
       if (url.endsWith('/pagelist')) return envelope([{page: 1, cid: 101}]);
@@ -181,7 +250,9 @@ async function run(name,fn){try{await fn();passed++;console.log('PASS '+name);}c
       if (url.endsWith('/wbi/playurl')) return envelope({dash: {audio: [{base_url: base, backup_url: [backup]}]}});
       throw Error('unexpected request: ' + url);
     }, xhr => xhr.url === base ? forbidden : media200);
+    f.context.env = {getUserVariables: () => ({SESSDATA: 'mock-session-for-tests'})};
     const search = await f.plugin.search('song', 1, 'music');
+    assert(!JSON.stringify(search).includes('mock-session-for-tests'));
     const playbackStart = f.calls.length;
     const result = await f.plugin.getMediaSource(search.data[0], 'high');
     assert.equal(result.url, backup);
@@ -202,7 +273,7 @@ async function run(name,fn){try{await fn();passed++;console.log('PASS '+name);}c
     assert.equal(headers.cookie, undefined);
     assert.equal(headers.host, undefined);
     assert.equal(headers.range, undefined);
-    assert(f.logs.every(line => !line.includes('sign=') && !line.includes('anon3')));
+    assert(f.logs.every(line => !line.includes('sign=') && !line.includes('anon3') && !line.includes('mock-session-for-tests')));
   });
   await run('Range-only backup passes the matching headers to the player and keeps diagnostics local', async () => {
     const data = {dash: {audio: [{baseUrl: base, backupUrl: [backup]}]}};

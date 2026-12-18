@@ -54,7 +54,7 @@
     {
       "name": "bilibili",
       "url": "https://raw.githubusercontent.com/hongxiang-zhao/MusicFreePlugins/master/dist/bilibili/index.js",
-      "version": "0.3.7-android.1"
+      "version": "0.3.8-android.1"
     },
     {
       "name": "WebDAV",

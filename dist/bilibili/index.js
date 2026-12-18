@@ -569,8 +569,74 @@ const searchHeaders = {
     "accept-language": "zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6",
 };
 const pageSize = 20;
+function searchSession() {
+    const settings = typeof env !== "undefined" && typeof env.getUserVariables === "function"
+        ? env.getUserVariables() : undefined;
+    const input = String((settings && settings.SESSDATA) || "").trim();
+    if (!input)
+        return "";
+    const value = input.replace(/^SESSDATA=/i, "");
+    if (value.length > 4096 || !/^[a-zA-Z0-9%+_~.,\/-]{16,}={0,2}$/.test(value)) {
+        throw new Error("请只填写 SESSDATA 的值，不要填密码或整串 Cookie");
+    }
+    return value.replace(/,/g, "%2C");
+}
+async function requestSearchApi(session, params, combined) {
+    const url = !params ? "https://api.bilibili.com/x/web-interface/nav"
+        : combined ? "https://api.bilibili.com/x/web-interface/wbi/search/all/v2"
+            : "https://api.bilibili.com/x/web-interface/search/type";
+    const cookies = [getCookieString(), session && "SESSDATA=" + session].filter(Boolean);
+    const requestHeaders = Object.assign({}, searchHeaders);
+    if (cookies.length)
+        requestHeaders.cookie = cookies.join("; ");
+    try {
+        const response = await axios_1.default.get(url, {
+            headers: requestHeaders,
+            params, withCredentials: false, maxRedirects: 0, timeout: 10000,
+        });
+        return response.data;
+    }
+    catch (_) {
+        throw new Error("无法连接 B 站，请稍后重试");
+    }
+}
+async function checkSearchLogin(page) {
+    function status(title, artist) {
+        return {
+            isEnd: true,
+            data: [{ id: "bili:playback-diagnostic:login", platform: "bilibili", title, artist }],
+        };
+    }
+    if (page > 1)
+        return { isEnd: true, data: [] };
+    let session;
+    try {
+        session = searchSession();
+    }
+    catch (_) {
+        return status("填写格式有误", "只填 SESSDATA 的值，不要填密码或整串 Cookie");
+    }
+    if (!session)
+        return status("游客模式", "尚未填写 SESSDATA");
+    try {
+        const res = await requestSearchApi(session);
+        if (res && res.code === 0 && res.data && res.data.isLogin === true) {
+            return status("已登录", "单曲使用综合搜索");
+        }
+        if (res && (res.code === -101 || (res.code === 0 && res.data && res.data.isLogin === false))) {
+            return status("未登录", "请检查 SESSDATA 是否完整或已过期");
+        }
+    }
+    catch (_) {
+    }
+    return status("暂时无法确认", "请稍后下拉刷新");
+}
 async function searchBase(keyword, page, searchType) {
-    await getCookie();
+    const session = searchSession();
+    try {
+        await getCookie();
+    }
+    catch (_) { }
     const params = {
         context: "",
         page,
@@ -586,14 +652,66 @@ async function searchBase(keyword, page, searchType) {
         single_column: 0,
         platform: "pc",
         from_source: "",
-        search_type: searchType,
         dynamic_offset: 0,
     };
-    const res = (await axios_1.default.get("https://api.bilibili.com/x/web-interface/search/type", {
-        headers: Object.assign(Object.assign({}, searchHeaders), { cookie: getCookieString() }),
-        params,
-    })).data;
-    return res.data;
+    const combined = searchType === "all";
+    let query = params;
+    if (combined) {
+        try {
+            query = await biliSignPlayParams(params, {});
+        }
+        catch (_) {
+            throw new Error("暂时无法准备综合搜索，请稍后重试");
+        }
+    }
+    else {
+        params.search_type = searchType;
+    }
+    const res = await requestSearchApi(session, query, combined);
+    if (res && res.data && res.data.v_voucher) {
+        throw new Error("B 站要求验证，暂时无法搜索");
+    }
+    if (!res || res.code !== 0 || !res.data) {
+        throw new Error(res && res.code === -101
+            ? "登录已失效，请更新或清空 SESSDATA"
+            : "B 站搜索失败，请稍后重试");
+    }
+    if (combined)
+        return webVideoResults(res.data, page);
+    if (Array.isArray(res.data.result))
+        return res.data;
+    if (res.data.numResults === 0)
+        return { result: [], numResults: 0 };
+    throw new Error("B 站没有返回有效的搜索结果");
+}
+function webVideoResults(data, page) {
+    var _l, _m, _o;
+    if (data.page != null && Number(data.page) !== Number(page)) {
+        throw new Error("B 站返回的页码不一致，请刷新后重试");
+    }
+    const info = (data.pageinfo && data.pageinfo.video) || {};
+    const total = Number((_m = (_l = info.numResults) !== null && _l !== void 0 ? _l : info.total) !== null && _m !== void 0 ? _m : data.numResults);
+    const pages = Number((_o = info.pages) !== null && _o !== void 0 ? _o : data.numPages);
+    const size = Number(data.pagesize || data.page_size) || pageSize;
+    if (!Array.isArray(data.result) && total !== 0) {
+        throw new Error("B 站没有返回可识别的搜索结果");
+    }
+    const groups = (Array.isArray(data.result) ? data.result : []).filter(group => group && group.result_type === "video" && Array.isArray(group.data));
+    if (!groups.length && total > 0)
+        throw new Error("B 站没有返回视频分组");
+    const result = [];
+    for (const group of groups) {
+        for (const item of group.data) {
+            if (!item || (item.type && item.type !== "video") || !item.title)
+                continue;
+            if (!item.bvid && !(Number(item.aid) > 0))
+                continue;
+            result.push(item.bvid ? item : Object.assign({}, item, { bvid: undefined }));
+        }
+    }
+    const isEnd = !result.length || (pages > 0 ? page >= pages
+        : Number.isFinite(total) ? page * size >= total : result.length < size);
+    return { result, isEnd };
 }
 async function getFavoriteList(id) {
     const result = [];
@@ -641,11 +759,12 @@ function formatMedia(result) {
         date: dayjs.unix(result.pubdate || result.created).format("YYYY-MM-DD"),
     };
 }
-async function searchAlbum(keyword, page) {
-    const resultData = await searchBase(keyword, page, "video");
+async function searchAlbum(keyword, page, type) {
+    var _l;
+    const resultData = await searchBase(keyword, page, type === "music" ? "all" : "video");
     const albums = resultData.result.map(formatMedia);
     return {
-        isEnd: resultData.numResults <= page * pageSize,
+        isEnd: (_l = resultData.isEnd) !== null && _l !== void 0 ? _l : (resultData.numResults <= page * pageSize),
         data: albums,
     };
 }
@@ -1043,9 +1162,14 @@ async function getMusicComments(musicItem) {
 module.exports = {
     platform: "bilibili",
     appVersion: ">=0.0",
-    version: "0.3.7-android.1",
+    version: "0.3.8-android.1",
     srcUrl: "https://raw.githubusercontent.com/hongxiang-zhao/MusicFreePlugins/master/dist/bilibili/index.js",
     author: "猫头猫",
+    userVariables: [{
+            key: "SESSDATA",
+            name: "SESSDATA（选填）",
+            hint: "只填自己的 SESSDATA 值，勿填密码。此处可见，请勿分享。保存后搜「登录检查」，清空并保存可恢复游客搜索。",
+        }],
     cacheControl: "no-store",
     primaryKey: ["id", "aid", "bvid", "cid"],
     hints: {
@@ -1058,11 +1182,13 @@ module.exports = {
     },
     supportedSearchType: ["music", "album", "artist"],
     async search(keyword, page, type) {
+        if (type === "music" && keyword === "登录检查")
+            return checkSearchLogin(page);
         const diagnostic = biliDiagSearch(keyword, page, type);
         if (diagnostic)
             return diagnostic;
         if (type === "album" || type === "music") {
-            return await searchAlbum(keyword, page);
+            return await searchAlbum(keyword, page, type);
         }
         if (type === "artist") {
             return await searchArtist(keyword, page);
